@@ -15,7 +15,7 @@
  * MIT licence.
  */
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const ELEMENT = 'glide-map-card';
 const EDITOR = 'glide-map-card-editor';
 const PALETTE = ['#818cf8', '#f472b6', '#fb923c', '#34d399', '#60a5fa', '#facc15', '#a78bfa', '#f87171'];
@@ -1048,7 +1048,7 @@ class GlideMapCard extends HTMLElement {
     if (attr) {
       const v = parseFloat(a[attr]);
       const k = { kmh: 1, ms: 3.6, mph: 1.609344 }[t.p.speed_unit || c.speed_unit] || 1;
-      if (v > 0) return v * k;
+      if (Number.isFinite(v) && v >= 0) return v * k;   // 0 = the tracker says it is standing still
     }
     return now - t.lastMoveAt < c.stop_after_s * 1000 ? t.calcSpd : 0;
   }
