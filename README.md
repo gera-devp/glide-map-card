@@ -93,6 +93,9 @@ people:
 | `stop_after_s` | `90` | No movement this long → stopped. |
 | `still_radius_m` | `75` | When stopped, ignore GPS drift within this radius. |
 | `driving_grace_s` | `180` | Max time a tracker's `driving` attribute (e.g. Life360) can keep a trip going after the last real move. |
+| `stale_fix_s` | `600` | A location older than this (Life360 `last_seen`, otherwise the state's time) never starts a trip. |
+| `max_gap_s` | `900` | The first update after this long without updates is shown as a jump, not a live drive. |
+| `max_accuracy_m` | `250` | While stopped, ignore fixes less accurate than this (cell-tower / Wi-Fi guesses). |
 | `speed_attribute` | *(empty)* | Tracker attribute holding speed. Empty = calculated from positions. |
 | `speed_unit` | `kmh` | Unit of that attribute: `kmh`, `ms`, `mph`. |
 | `together_m` / `apart_m` | `150` / `350` | Share one icon within this distance, split again beyond the second. |

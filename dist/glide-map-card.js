@@ -15,7 +15,7 @@
  * MIT licence.
  */
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const ELEMENT = 'glide-map-card';
 const EDITOR = 'glide-map-card-editor';
 const PALETTE = ['#818cf8', '#f472b6', '#fb923c', '#34d399', '#60a5fa', '#facc15', '#a78bfa', '#f87171'];
@@ -56,6 +56,9 @@ const DEFAULTS = {
   bike_max_kmh: 25,
   stop_after_s: 90,
   still_radius_m: 75,        // while stopped, fixes inside this radius are GPS drift → ignored
+  stale_fix_s: 600,          // a location older than this (Life360 last_seen / state time) never starts a trip
+  max_gap_s: 900,            // after this long without updates, a jump is shown as a move, not a live drive
+  max_accuracy_m: 250,       // while stopped, fixes less accurate than this are ignored
   driving_grace_s: 180,      // a tracker's `driving` attribute (e.g. Life360) extends a trip at most this long
   follow: true,
   follow_zoom: 16,
@@ -817,7 +820,8 @@ class GlideMapCard extends HTMLElement {
           if (!a || a.latitude == null || a.longitude == null) continue;
           const pt = [+a.latitude, +a.longitude, (r.lu || r.lc || 0) * 1000, 0];
           const last = t.pts[t.pts.length - 1];
-          if (!last || distM(last, pt) > 15) t.pts.push(pt);
+          if (last && pt[2] - last[2] > c.max_gap_s * 1000 && distM(last, pt) > c.still_radius_m) t.pts.push(null, pt);
+          else if (!last || distM(last, pt) > 15) t.pts.push(pt);
         }
         if (c.snap_to_roads && t.pts.length >= 2) this._routeHistory(t, t.pts.length);
       }
@@ -859,19 +863,47 @@ class GlideMapCard extends HTMLElement {
     if (fixed) { this._kick(); this._camera(now, true); }
   }
 
+  // When the phone actually took this location (Life360 `last_seen`), else when HA stored it.
+  _fixTime(s, now) {
+    const a = (s && s.attributes) || {};
+    const raw = a.last_seen || a.last_located || (s && s.last_updated);
+    const ts = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(ts) ? Math.min(ts, now - (this._skew || 0)) : now - (this._skew || 0);
+  }
+
+  // If this browser's clock runs ahead of Home Assistant's, fresh locations would look old.
+  // Estimate that offset from the newest update HA has sent (checked once a minute).
+  _updateSkew(now) {
+    if (this._skewAt && now - this._skewAt < 60000) return;
+    this._skewAt = now;
+    let newest = 0;
+    const S = this._hass.states;
+    for (const id in S) { const ts = Date.parse(S[id].last_updated); if (ts > newest) newest = ts; }
+    this._skew = newest ? Math.max(0, now - newest - 5000) : 0;
+  }
+
   _fix(t, s, pos, now) {
     const c = this._config;
     this._ensureOnMap(t);
+    this._updateSkew(now);
+    const fixTs = this._fixTime(s, now);
+    const age = now - (this._skew || 0) - fixTs;
 
     // First fix: place without animation, take heading from the history trail
     if (!t.cur) {
-      t.cur = pos.slice(); t.from = pos; t.to = pos; t.lastFixAt = now;
+      t.cur = pos.slice(); t.from = pos; t.to = pos; t.lastFixAt = now; t.lastFixTs = fixTs;
       const last = t.pts[t.pts.length - 1];
-      if (!last || distM(last, pos) > 15) t.pts.push([pos[0], pos[1], now]);
+      if (!last || distM(last, pos) > 15) t.pts.push([pos[0], pos[1], fixTs]);
+      // Start "already moving" only when the newest location is fresh AND the last real move
+      // (more than the stay-put radius) happened just before it. History that lags behind the
+      // current state, trips from hours ago, or a stuck 'driving' flag never start in motion.
       const n = t.pts.length;
-      if (n >= 2 && distM(t.pts[n - 2], t.pts[n - 1]) > 15) {
-        t.heading = t.headingCur = bearing(t.pts[n - 2], t.pts[n - 1]);
-        if (now - t.pts[n - 1][2] < c.stop_after_s * 1000) t.lastMoveAt = t.pts[n - 1][2];
+      if (n >= 2 && t.pts[n - 2] && t.pts[n - 1]) {
+        const a = t.pts[n - 2], b = t.pts[n - 1];
+        if (distM(a, b) > 15) t.heading = t.headingCur = bearing(a, b);
+        const fresh = age < c.stop_after_s * 1000;
+        const recentMove = distM(a, b) > c.still_radius_m && b[2] - a[2] < c.stop_after_s * 2000;
+        if (fresh && recentMove) t.lastMoveAt = now - age;
       }
       if (!t.lastMoveAt) t.anchor = pos.slice();
       this._place(t, pos);
@@ -880,6 +912,30 @@ class GlideMapCard extends HTMLElement {
     }
 
     const acc = +s.attributes.gps_accuracy || 0;
+
+    // Out of order: an older location re-sent after a newer one (Life360 does this) → ignore
+    if (t.lastFixTs && fixTs < t.lastFixTs - 1000) return;
+    const fixGap = t.lastFixTs ? (fixTs - t.lastFixTs) / 1000 : 0;
+    t.lastFixTs = Math.max(t.lastFixTs || 0, fixTs);
+
+    // Stopped, and this fix is too inaccurate to prove anything (cell-tower / Wi-Fi guess) → ignore
+    if (t.anchor && acc > c.max_accuracy_m) { t.lastFixAt = now; return; }
+
+    // An old location, or the first one after a long silence: move the marker there, but don't
+    // treat it as a live drive (no vehicle, no follow camera, no straight trail across town).
+    if (distM(t.to || t.cur, pos) > c.still_radius_m && (age > c.stale_fix_s * 1000 || fixGap > c.max_gap_s)) {
+      t.anchor = pos.slice(); t.cand = pos.slice(); t.lastMoveAt = 0; t.tripVehicle = null; t.fastSince = null;
+      t.from = t.cur.slice(); t.to = pos; t.t0 = now; t.lastFixAt = now;
+      t.dur = distM(t.cur, pos) > 30000 ? 0 : 1500; t.anim = t.dur > 0;
+      this._setPath(t, [t.from, pos], false);
+      t.fixId = (t.fixId || 0) + 1;
+      if (t.pts.length && t.pts[t.pts.length - 1] !== null) t.pts.push(null);   // break the trail here
+      t.pts.push([pos[0], pos[1], fixTs, 0]);
+      t.teleport = true;
+      if (!t.anim) { t.cur = pos.slice(); this._place(t, pos); }
+      this._drawTrail(t);
+      return;
+    }
 
     // Stopped somewhere: anything inside the bubble is GPS drift — keep the marker still,
     // no heading, no trail, no speed, no status change. Life360's 'driving' flag often stays
@@ -915,12 +971,14 @@ class GlideMapCard extends HTMLElement {
     if (real) {
       const fromPt = distM(t.cur, pos) > 10 ? t.cur : t.to;
       t.heading = bearing(fromPt, pos);
-      t.calcSpd = Math.min((dist / gapS) * 3.6, 180);
+      const spdGap = fixGap > 1 ? fixGap : gapS;
+      t.calcSpd = Math.min((dist / spdGap) * 3.6, 180);
       this._commitTraversed(t, now);               // trail = where the marker has been (on the road)
       const cutoff = now - c.hours_to_show * 3600e3;
-      while (t.pts.length && t.pts[0][2] < cutoff) t.pts.shift();
+      while (t.pts.length && (!t.pts[0] || t.pts[0][2] < cutoff)) t.pts.shift();
     }
 
+    t.teleport = false;
     t.from = t.cur.slice();
     t.to = pos;
     t.t0 = now;
@@ -1014,7 +1072,10 @@ class GlideMapCard extends HTMLElement {
 
   // Re-draw the history trail along roads (moving parts only), a chunk of waypoints per request
   async _routeHistory(t, seedCount) {
-    const raw = t.pts.slice(0, seedCount);
+    const all = t.pts.slice(0, seedCount);
+    const cut = all.lastIndexOf(null);                 // only route the part after the last break
+    const head = cut >= 0 ? all.slice(0, cut + 1) : [];
+    const raw = cut >= 0 ? all.slice(cut + 1) : all;
     if (raw.length < 2) return;
     const way = [raw[0]];
     for (let i = 1; i < raw.length; i++) {
@@ -1036,7 +1097,7 @@ class GlideMapCard extends HTMLElement {
       if (!ok) chunk.slice(1).forEach((p) => out.push([p[0], p[1], p[2], 0]));
       if (!this._map) return;
     }
-    t.pts = out.concat(t.pts.slice(seedCount));
+    t.pts = head.concat(out, t.pts.slice(seedCount));
     this._drawTrail(t);
   }
 
@@ -1400,13 +1461,18 @@ class GlideMapCard extends HTMLElement {
     const features = [];
     for (const t of this._tracks) {
       const flag = t.pathRouted ? 1 : 0;
-      let coords = t.pts.map((p) => [p[1], p[0], p[3] ? 1 : 0]);
-      if (t.anim) this._traversed(t).forEach((v) => coords.push([v[1], v[0], flag]));
-      if (t.cur) coords.push([t.cur[1], t.cur[0], t.anim ? flag : 0]);
-      coords = this._smoothLine(coords);
-      if (coords.length >= 2) {
-        features.push({ type: 'Feature', properties: { color: t.p.color },
-          geometry: { type: 'LineString', coordinates: coords } });
+      // Split the trail at breaks (null) left by jumps after a long silence
+      const runs = [[]];
+      t.pts.forEach((p) => { if (p) runs[runs.length - 1].push([p[1], p[0], p[3] ? 1 : 0]); else runs.push([]); });
+      const tail = runs[runs.length - 1];
+      if (t.anim && !t.teleport) this._traversed(t).forEach((v) => tail.push([v[1], v[0], flag]));
+      if (t.cur && !(t.anim && t.teleport)) tail.push([t.cur[1], t.cur[0], t.anim ? flag : 0]);
+      for (const run of runs) {
+        const coords = this._smoothLine(run);
+        if (coords.length >= 2) {
+          features.push({ type: 'Feature', properties: { color: t.p.color },
+            geometry: { type: 'LineString', coordinates: coords } });
+        }
       }
     }
     src.setData({ type: 'FeatureCollection', features });
@@ -1750,6 +1816,9 @@ const EDITOR_SECTIONS = [
       ['stop_after_s', 'number', 'Stopped after no movement for (s)', { min: 15 }],
       ['still_radius_m', 'number', 'Ignore GPS drift within (m) when stopped', { min: 10 }],
       ['driving_grace_s', 'number', 'Max extra time a "driving" attribute keeps a trip going (s)', { min: 0 }],
+      ['stale_fix_s', 'number', 'Locations older than this never start a trip (s)', { min: 60 }],
+      ['max_gap_s', 'number', 'After this long without updates, show a jump, not a drive (s)', { min: 60 }],
+      ['max_accuracy_m', 'number', 'While stopped, ignore fixes less accurate than (m)', { min: 20 }],
       ['speed_attribute', 'text', 'Speed attribute on the tracker (empty = work it out)'],
       ['speed_unit', 'select', 'Unit of that attribute', ['kmh', 'ms', 'mph']],
       ['together_m', 'number', 'Share one icon when moving within (m)', { min: 20 }],
