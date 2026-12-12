@@ -15,7 +15,7 @@
  * MIT licence.
  */
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const ELEMENT = 'glide-map-card';
 const EDITOR = 'glide-map-card-editor';
 const PALETTE = ['#818cf8', '#f472b6', '#fb923c', '#34d399', '#60a5fa', '#facc15', '#a78bfa', '#f87171'];
@@ -44,7 +44,15 @@ const DEFAULTS = {
   follow_heading: true,      // 3D + following one vehicle → map turns to the direction of travel
   geocoder: 'nominatim',     // road / landmark names in the people list: nominatim | none
   geocoder_url: 'https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&namedetails=1&accept-language=en',
-  trail_smoothing: 3,        // Chaikin passes over the trail (0 = raw); road-snapped parts stay exact
+  trail_smoothing: 2,        // rounding passes for closely spaced GPS points (0 = raw); road parts stay exact
+  gap_m: 200,                // a stretch longer than this that couldn't be matched to a road is drawn dashed
+  dense_gap_s: 20,           // updates this close in time…
+  dense_dist_m: 250,         // …and distance are joined directly (accurate already, no routing needed)
+  route_wait_ms: 1500,       // hold a glide up to this long so it can start on the road
+  request_updates: true,     // following someone asks their tracker for live updates (like opening them in Life360)
+  request_every_s: 50,       // …repeated this often while followed and moving
+  request_idle_max_s: 300,   // …and for at most this long once they've stopped
+  debug: false,              // small overlay with update rate, fix age and routing results
   snap_to_roads: true,       // route each gap between fixes along real roads (OSRM) for marker + trail
   router_url: 'https://routing.openstreetmap.de/routed-{profile}/route/v1/driving/',   // {profile}: car | foot
   vehicle_scale: 0.8,        // size of the car / bike icon (1 = original drawing)
@@ -65,7 +73,7 @@ const DEFAULTS = {
   overview_every_s: 240,
   overview_hold_s: 10,
   min_anim_s: 2,
-  max_anim_s: 30,
+  max_anim_s: 12,            // the marker catches up with each new location within this many seconds
   refit_idle_s: 30,
   maplibre_js: 'https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js',
   maplibre_css: 'https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css',
@@ -188,6 +196,9 @@ ha-card{position:relative;overflow:hidden;border-radius:var(--ha-card-border-rad
 .flm-map{position:absolute!important;inset:0;background:#1f2228;font-family:-apple-system,'SF Pro Text',sans-serif}
 .flm-err{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:10;
   color:rgba(255,255,255,.6);font:500 12px -apple-system,sans-serif;padding:16px;text-align:center}
+.flm-debug{position:absolute;left:10px;bottom:calc(var(--flm-overlap,56px) + 8px);z-index:1000;max-width:calc(100% - 20px);
+  padding:5px 8px;border-radius:8px;background:rgba(0,0,0,.72);color:#cfe3ff;white-space:pre;overflow:hidden;
+  font:500 9px/1.45 ui-monospace,Menlo,Consolas,monospace;pointer-events:none}
 .flm-note{position:absolute;top:10px;right:10px;z-index:1000;max-width:70%;padding:3px 8px;border-radius:8px;
   background:rgba(239,68,68,.85);color:#fff;font:600 9px/1.4 -apple-system,sans-serif;pointer-events:none}
 
@@ -651,10 +662,14 @@ class GlideMapCard extends HTMLElement {
     if (!map.getSource('flm-trails')) {
       map.addSource('flm-trails', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
       const lay = { 'line-cap': 'round', 'line-join': 'round' };
-      map.addLayer({ id: 'flm-trail-glow', type: 'line', source: 'flm-trails', layout: lay,
+      const solid = ['!=', ['get', 'gap'], true];
+      map.addLayer({ id: 'flm-trail-glow', type: 'line', source: 'flm-trails', layout: lay, filter: solid,
         paint: { 'line-color': ['get', 'color'], 'line-width': 9, 'line-opacity': 0.14, 'line-blur': 3 } });
-      map.addLayer({ id: 'flm-trail', type: 'line', source: 'flm-trails', layout: lay,
+      map.addLayer({ id: 'flm-trail', type: 'line', source: 'flm-trails', layout: lay, filter: solid,
         paint: { 'line-color': ['get', 'color'], 'line-width': 3, 'line-opacity': 0.85 } });
+      map.addLayer({ id: 'flm-trail-gap', type: 'line', source: 'flm-trails', layout: { 'line-cap': 'butt' },
+        filter: ['==', ['get', 'gap'], true],
+        paint: { 'line-color': ['get', 'color'], 'line-width': 2.5, 'line-opacity': 0.45, 'line-dasharray': [1.2, 1.6] } });
       this._trailDirty = true;
       this._kick();
     }
@@ -956,6 +971,10 @@ class GlideMapCard extends HTMLElement {
 
     const g = Math.min(gapS, c.max_anim_s * 2);
     t.gapEma = t.gapEma == null ? g : t.gapEma * 0.6 + g * 0.4;
+    const fg = fixGap > 0 ? Math.min(fixGap, 600) : gapS;
+    t.fixGapEma = t.fixGapEma == null ? fg : t.fixGapEma * 0.7 + fg * 0.3;
+    const d0 = (t.diag = t.diag || { fixes: 0, ok: 0, fail: 0, direct: 0 });
+    d0.fixes++;
 
     let dur;
     if (dist > 30000) dur = 0;                     // huge jump (phone was offline) → snap
@@ -979,6 +998,7 @@ class GlideMapCard extends HTMLElement {
     }
 
     t.teleport = false;
+    t.waiting = false;
     t.from = t.cur.slice();
     t.to = pos;
     t.t0 = now;
@@ -988,7 +1008,14 @@ class GlideMapCard extends HTMLElement {
     t.fixId = (t.fixId || 0) + 1;
     if (!t.anim) { t.cur = pos.slice(); this._place(t, pos); this._drawTrail(t); }
     else if (real && c.snap_to_roads && dist >= 50 && dist <= 25000) {
-      this._requestRoute(t, t.fixId, t.from, pos, t.mode === 'walk' ? 'foot' : 'car');
+      // Live-rate updates close together are already accurate: join them directly.
+      const gapForDense = fixGap > 0 ? fixGap : gapS;
+      if (gapForDense <= c.dense_gap_s && dist <= c.dense_dist_m) d0.direct++;
+      else {
+        t.t0 = now + c.route_wait_ms;          // wait briefly so the glide can start on the road
+        t.waiting = true;
+        this._requestRoute(t, t.fixId, t.from, pos, t.mode === 'walk' ? 'foot' : 'car');
+      }
     }
     t.lastFixAt = now;
   }
@@ -1026,19 +1053,29 @@ class GlideMapCard extends HTMLElement {
   }
 
   // One shared, polite queue for the public routing server (≤ 1 request / second)
-  _routeFetch(url) {
+  // Live requests jump ahead of history requests; HTTP 429 (too many requests) backs off.
+  _routeFetch(url, live) {
     return new Promise((resolve, reject) => {
       const q = (GlideMapCard._routeQ = GlideMapCard._routeQ || []);
-      if (q.length > 12) return reject(new Error('route queue full'));
-      q.push({ url, resolve, reject });
+      if (q.length > 16) {
+        const drop = q.findIndex((j) => !j.live);
+        if (!live || drop < 0) return reject(new Error('route queue full'));
+        q.splice(drop, 1)[0].reject(new Error('route queue full'));
+      }
+      const job = { url, resolve, reject, live: !!live };
+      if (live) { const i = q.findIndex((j) => !j.live); if (i < 0) q.push(job); else q.splice(i, 0, job); } else q.push(job);
       const pump = () => {
         if (GlideMapCard._routeBusy || !q.length) return;
         GlideMapCard._routeBusy = true;
-        const job = q.shift();
-        fetch(job.url).then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
-          .then((j) => (j && j.code === 'Ok' && j.routes && j.routes[0] ? job.resolve(j.routes[0]) : job.reject(new Error('no route'))))
-          .catch(job.reject)
-          .finally(() => setTimeout(() => { GlideMapCard._routeBusy = false; pump(); }, 1000));
+        const j0 = q.shift();
+        let wait = 1000;
+        fetch(j0.url).then((r) => {
+          if (r.status === 429) wait = 10000;
+          return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status));
+        })
+          .then((j) => (j && j.code === 'Ok' && j.routes && j.routes[0] ? j0.resolve(j.routes[0]) : j0.reject(new Error('no route'))))
+          .catch(j0.reject)
+          .finally(() => setTimeout(() => { GlideMapCard._routeBusy = false; pump(); }, wait));
       };
       pump();
     });
@@ -1058,16 +1095,26 @@ class GlideMapCard extends HTMLElement {
   }
 
   _requestRoute(t, fixId, from, to, profile) {
-    this._routeFetch(this._routeUrl([from, to], profile)).then((route) => {
-      if (t.fixId !== fixId || !t.anim || !this._legsOk(route, [from, to])) return;
+    const d = (t.diag = t.diag || { fixes: 0, ok: 0, fail: 0, direct: 0 });
+    const release = () => {                      // start a held glide now
+      if (t.fixId === fixId && t.waiting) { t.waiting = false; t.t0 = Math.min(t.t0, Date.now()); this._kick(); }
+    };
+    this._routeFetch(this._routeUrl([from, to], profile), true).then((route) => {
+      if (t.fixId !== fixId || !t.anim) return;
+      if (!this._legsOk(route, [from, to])) { d.fail++; d.lastErr = 'detour'; release(); return; }
       const k = t.dur ? (Date.now() - t.t0) / t.dur : 1;
-      if (k > 0.5) return;                       // too late to swap without a visible jump
+      if (k > 0.5) { d.fail++; d.lastErr = 'late'; release(); return; }   // too late to swap without a jump
       const road = route.geometry.coordinates.map((c) => [c[1], c[0]]);
       // End on the road when the GPS point is just beside it (no little spur off the road)
       const end = distM(road[road.length - 1], to) <= 30 ? [] : [to];
       this._setPath(t, [from, ...road, ...end], true);
-      this._kick();
-    }).catch((e) => { if (!/queue full/.test(e.message)) console.debug('glide-map-card: route', e.message); });
+      d.ok++;
+      release();
+    }).catch((e) => {
+      d.fail++; d.lastErr = String(e.message || e).slice(0, 24);
+      release();
+      if (!/queue full/.test(e.message)) console.debug('glide-map-card: route', e.message);
+    });
   }
 
   // Re-draw the history trail along roads (moving parts only), a chunk of waypoints per request
@@ -1083,8 +1130,9 @@ class GlideMapCard extends HTMLElement {
     }
     if (way.length < 2) return;
     const out = [way[0].slice(0, 3).concat(0)];
-    for (let s0 = 0; s0 < way.length - 1; s0 += 19) {
-      const chunk = way.slice(s0, s0 + 20);
+    for (let s0 = 0, n = 0; s0 < way.length - 1; s0 += 39, n++) {
+      const chunk = way.slice(s0, s0 + 40);
+      if (n >= 6) { chunk.slice(1).forEach((p) => out.push([p[0], p[1], p[2], 0])); continue; }   // cap the requests
       let ok = false;
       try {
         const route = await this._routeFetch(this._routeUrl(chunk, 'car'));
@@ -1207,6 +1255,8 @@ class GlideMapCard extends HTMLElement {
     }
     this._renderList(now);
     this._camera(now, false);
+    this._liveRequest(now, false);
+    this._renderDebug(now);
   }
 
   _highlighted(p) {
@@ -1426,7 +1476,7 @@ class GlideMapCard extends HTMLElement {
     for (const t of this._tracks) {
       if (!t.cur || !t.onMap) continue;
       if (t.anim) {
-        const k = t.dur ? Math.min(1, (now - t.t0) / t.dur) : 1;
+        const k = t.dur ? clamp((now - t.t0) / t.dur, 0, 1) : 1;
         if (t.path) {
           t.pathK = k;
           t.cur = this._pathPos(t, k);
@@ -1468,15 +1518,37 @@ class GlideMapCard extends HTMLElement {
       if (t.anim && !t.teleport) this._traversed(t).forEach((v) => tail.push([v[1], v[0], flag]));
       if (t.cur && !(t.anim && t.teleport)) tail.push([t.cur[1], t.cur[0], t.anim ? flag : 0]);
       for (const run of runs) {
-        const coords = this._smoothLine(run);
-        if (coords.length >= 2) {
-          features.push({ type: 'Feature', properties: { color: t.p.color },
-            geometry: { type: 'LineString', coordinates: coords } });
+        for (const piece of this._trailPieces(run)) {
+          const coords = piece.gap ? piece.pts.map((p) => [p[0], p[1]]) : this._smoothLine(piece.pts);
+          if (coords.length >= 2) {
+            features.push({ type: 'Feature', properties: { color: t.p.color, gap: piece.gap },
+              geometry: { type: 'LineString', coordinates: coords } });
+          }
         }
       }
     }
     src.setData({ type: 'FeatureCollection', features });
     this._trailDirty = false;
+  }
+
+  // Split a run into solid pieces (road-matched, or GPS points close together) and dashed
+  // "gap" pieces: a long straight jump nobody knows the real path of. Never smooth a gap into
+  // a curve: that is what drew trails through buildings.
+  _trailPieces(run) {
+    const out = [];
+    if (run.length < 2) return out;
+    let cur = [run[0]];
+    for (let i = 1; i < run.length; i++) {
+      const p = run[i - 1], q = run[i];
+      const isGap = !q[2] && distM([p[1], p[0]], [q[1], q[0]]) > this._config.gap_m;
+      if (isGap) {
+        if (cur.length >= 2) out.push({ gap: false, pts: cur });
+        out.push({ gap: true, pts: [p, q] });
+        cur = [q];
+      } else cur.push(q);
+    }
+    if (cur.length >= 2) out.push({ gap: false, pts: cur });
+    return out;
   }
 
   // coords: [lng, lat, onRoad]. Drop GPS zig-zag (< 15 m) and round corners (Chaikin) on the
@@ -1721,12 +1793,49 @@ class GlideMapCard extends HTMLElement {
     const cam = this._cam = this._cam || { mode: 'all', busyUntil: 0, lastOverview: 0, until: 0, focus: null };
     const same = cam.focus === entity;
     cam.focus = same ? null : entity;
+    if (cam.focus) { this._focusAt = Date.now(); this._liveRequest(Date.now(), true); }
     cam.mode = 'reset';
     cam.busyUntil = 0;
     cam.lastOverview = Date.now();
     this._userAt = 0;
     this._syncUi();
     this._camera(Date.now(), false);
+  }
+
+  // Ask the followed person's tracker for a fresh location (Life360: ~5-second updates for about a
+  // minute, the same as opening them in the app). Repeats while they move; stops a few minutes
+  // after they've stopped, or when you stop following, so phones aren't kept awake.
+  _liveRequest(now, first) {
+    const c = this._config;
+    const id = this._cam && this._cam.focus;
+    if (!c.request_updates || !id || !this._hass || !this._hass.callService) return;
+    const t = (this._tracks || []).find((x) => x.p.entity === id);
+    if (!t) return;
+    const moving = t.mode && t.mode !== 'idle';
+    if (!first && !moving && now - (this._focusAt || 0) > c.request_idle_max_s * 1000) return;
+    if (now - (t.reqAt || 0) < c.request_every_s * 1000) return;
+    t.reqAt = now;
+    try {
+      const r = this._hass.callService('homeassistant', 'update_entity', { entity_id: id });
+      if (r && r.catch) r.catch(() => {});
+    } catch (e) { /* not allowed / offline */ }
+  }
+
+  _renderDebug(now) {
+    const card = this.shadowRoot && this.shadowRoot.querySelector('ha-card');
+    if (!this._config.debug || !card) return;
+    let box = card.querySelector('.flm-debug');
+    if (!box) { box = document.createElement('div'); box.className = 'flm-debug'; card.appendChild(box); }
+    const skew = this._skew || 0;
+    box.textContent = this._tracks.map((t) => {
+      const d = t.diag || { fixes: 0, ok: 0, fail: 0, direct: 0 };
+      const age = t.lastFixTs ? Math.round((now - skew - t.lastFixTs) / 1000) + 's' : '–';
+      const every = t.fixGapEma ? Math.round(t.fixGapEma) + 's' : '–';
+      const name = String(t.p.initials || t.p._initials || t.p.entity).slice(0, 3);
+      return name + ' ' + (t.mode || 'idle').padEnd(4) + ' fix ' + age + ' ago · every ' + every +
+        ' · road ' + d.ok + '✓ ' + d.fail + '✗ ' + d.direct + '↦' + (d.lastErr ? ' (' + d.lastErr + ')' : '') +
+        (t.reqAt && now - t.reqAt < 60000 ? ' · live' : '');
+    }).join('\n');
   }
 
   _syncUi() {
@@ -1807,6 +1916,8 @@ const EDITOR_SECTIONS = [
       ['overview_every_s', 'number', 'While following, show everyone every (s)', { min: 30 }],
       ['overview_hold_s', 'number', '…for (s)', { min: 3 }],
       ['refit_idle_s', 'number', 'Pause the camera after you touch the map (s)', { min: 0 }],
+      ['request_updates', 'bool', 'Following someone asks their tracker for live updates (Life360)'],
+      ['request_every_s', 'number', '…repeat while they move, every (s)', { min: 20 }],
     ],
   },
   {
@@ -1824,6 +1935,7 @@ const EDITOR_SECTIONS = [
       ['together_m', 'number', 'Share one icon when moving within (m)', { min: 20 }],
       ['apart_m', 'number', '…until this far apart (m)', { min: 50 }],
       ['vehicle_scale', 'number', 'Car / bike icon size', { min: 0.3, max: 2, step: 0.1 }],
+      ['max_anim_s', 'number', 'Catch up with each new location within (s)', { min: 2, max: 60 }],
     ],
   },
   {
@@ -1831,6 +1943,8 @@ const EDITOR_SECTIONS = [
       ['hours_to_show', 'number', 'Trail length (hours, 0 = off)', { min: 0, max: 48 }],
       ['snap_to_roads', 'bool', 'Follow real roads between updates (OpenStreetMap routing)'],
       ['trail_smoothing', 'number', 'Trail smoothing passes', { min: 0, max: 5 }],
+      ['gap_m', 'number', 'Draw unmatched stretches longer than (m) dashed', { min: 50 }],
+      ['debug', 'bool', 'Show diagnostics (update rate, fix age, road matching)'],
       ['geocoder', 'select', 'Road / landmark names', ['nominatim', 'none']],
       ['highlight_text', 'text', 'Highlight label (shown when a person\'s highlight entity is on)'],
     ],

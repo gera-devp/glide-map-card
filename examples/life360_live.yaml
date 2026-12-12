@@ -1,0 +1,143 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Life360 live mode while travelling  —  /config/packages/life360_live.yaml  (example for Glide Map Card)
+#
+# Why: Life360 phones normally report every 30 s to a few minutes. When you open
+# someone in the Life360 app, their phone switches to ~5-second updates for about
+# a minute. The Life360 integration can send that same request: calling
+# homeassistant.update_entity on a member's tracker.
+#
+# What this does: as soon as someone starts travelling (Life360 says driving, or
+# they're above 12 km/h for 20 s, which also catches scooters), it asks their phone
+# for live updates every 30 s. It stops 3 minutes after they've stopped moving,
+# 1 minute after they get home, or after 3 hours at the latest. Phones are only
+# asked while they're actually on the move, never while parked or at home.
+#
+# Needs: the Life360 custom integration (pnbruckner/ha-life360) recent enough to
+# have a per-member "update location" button — that's the version where
+# update_entity requests a live location. Older versions just ignore the request.
+#
+# Install:
+#   1. configuration.yaml — under your ONE existing `homeassistant:` key (a second
+#      `homeassistant:` block would silently replace the first) add:
+#        homeassistant:
+#          packages: !include_dir_named packages
+#   2. Save this file as /config/packages/life360_live.yaml
+#   3. Developer Tools → YAML → Check configuration, then restart Home Assistant.
+#   4. Turn on "Live family tracking while travelling" (input_boolean.life360_live_mode).
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Replace the example trackers / helpers with your own (one input_boolean per person).
+
+input_boolean:
+  life360_live_mode:
+    name: Live family tracking while travelling
+    icon: mdi:map-marker-radius
+  live_alex:
+    name: Live tracking · Alex
+    icon: mdi:map-marker-path
+  live_priya:
+    name: Live tracking · Priya
+    icon: mdi:map-marker-path
+
+automation:
+  # ── 1. Someone starts travelling → switch their live tracking on and ask right away
+  - id: life360_live_start
+    alias: "Life360 live · start when someone starts travelling"
+    mode: queued
+    max: 10
+    variables:
+      flags:
+        device_tracker.life360_alex: input_boolean.live_alex
+        device_tracker.life360_priya: input_boolean.live_priya
+    triggers:
+      - trigger: state
+        entity_id: &trackers
+          - device_tracker.life360_alex
+          - device_tracker.life360_priya
+        attribute: driving
+        to: true
+      - trigger: numeric_state
+        entity_id: *trackers
+        attribute: speed
+        above: 12
+        for: "00:00:20"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.life360_live_mode
+        state: "on"
+    actions:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: "{{ flags[trigger.entity_id] }}"
+      - action: homeassistant.update_entity
+        target:
+          entity_id: "{{ trigger.entity_id }}"
+
+  # ── 2. Every 30 s, ask the phones of everyone currently travelling for live updates
+  - id: life360_live_ping
+    alias: "Life360 live · keep updates coming while travelling"
+    mode: single
+    max_exceeded: silent
+    variables:
+      flags:
+        device_tracker.life360_alex: input_boolean.live_alex
+        device_tracker.life360_priya: input_boolean.live_priya
+      live: >-
+        {% set ns = namespace(ids=[]) %}
+        {% for tracker, flag in flags.items() if is_state(flag, 'on') %}
+          {% set ns.ids = ns.ids + [tracker] %}
+        {% endfor %}
+        {{ ns.ids }}
+    triggers:
+      - trigger: time_pattern
+        seconds: "/30"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.life360_live_mode
+        state: "on"
+      - condition: template
+        value_template: "{{ live | count > 0 }}"
+    actions:
+      - action: homeassistant.update_entity
+        target:
+          entity_id: "{{ live }}"
+
+  # ── 3. Stop asking: stopped for 3 min, home for 1 min, 3-hour safety cap, or master off
+  - id: life360_live_stop
+    alias: "Life360 live · stop when they've stopped"
+    mode: queued
+    max: 10
+    variables:
+      flags:
+        device_tracker.life360_alex: input_boolean.live_alex
+        device_tracker.life360_priya: input_boolean.live_priya
+    triggers:
+      - trigger: numeric_state
+        entity_id: *trackers
+        attribute: speed
+        below: 4
+        for: "00:03:00"
+        id: stopped
+      - trigger: state
+        entity_id: *trackers
+        to: home
+        for: "00:01:00"
+        id: home
+      - trigger: state
+        entity_id:
+          - input_boolean.live_alex
+          - input_boolean.live_priya
+        to: "on"
+        for: "03:00:00"
+        id: cap
+      - trigger: state
+        entity_id: input_boolean.life360_live_mode
+        to: "off"
+        id: master
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: >-
+            {% if trigger.id == 'master' %}{{ flags.values() | list }}
+            {% elif trigger.id == 'cap' %}{{ trigger.entity_id }}
+            {% else %}{{ flags[trigger.entity_id] }}{% endif %}

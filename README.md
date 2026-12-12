@@ -89,6 +89,8 @@ people:
 | `default_zoom` / `max_fit_zoom` | `14` / `16` | Zoom for one person / closest zoom when showing everyone. |
 | `overview_every_s` / `overview_hold_s` | `240` / `10` | While following, show everyone every N s for M s. |
 | `refit_idle_s` | `30` | After you touch the map, the camera waits this long. |
+| `request_updates` | `true` | Following someone (tap their avatar) asks their tracker for live updates — with Life360, ~5-second updates for about a minute, like opening them in the Life360 app. |
+| `request_every_s` | `50` | Repeat that request this often while they're moving. Stops 5 minutes after they've stopped, or when you stop following. |
 | `walk_max_kmh` / `bike_max_kmh` | `7` / `25` | Speed bands for walker / bike / car. |
 | `stop_after_s` | `90` | No movement this long → stopped. |
 | `still_radius_m` | `75` | When stopped, ignore GPS drift within this radius. |
@@ -100,9 +102,12 @@ people:
 | `speed_unit` | `kmh` | Unit of that attribute: `kmh`, `ms`, `mph`. |
 | `together_m` / `apart_m` | `150` / `350` | Share one icon within this distance, split again beyond the second. |
 | `vehicle_scale` | `0.8` | Car / bike icon size. |
+| `max_anim_s` | `12` | The marker catches up with each new location within this many seconds. |
 | `hours_to_show` | `2` | Trail length (0 = off). |
 | `snap_to_roads` | `true` | Glide and draw trails along real roads (OSRM routing). |
-| `trail_smoothing` | `3` | Rounding passes for parts of the trail that aren't road-snapped. |
+| `trail_smoothing` | `2` | Rounding passes for closely spaced GPS points. Road-matched parts stay exact. |
+| `gap_m` | `200` | A stretch longer than this that couldn't be matched to a road is drawn as a faint dashed line instead of a guessed curve. |
+| `debug` | `false` | Small overlay per person: how often updates arrive, how old the last one is, and road-matching results. |
 | `geocoder` | `nominatim` | Road / landmark names in the list, or `none`. |
 | `highlight_text` | `Happy Birthday!` | Label for highlighted people. |
 | `vector_style`, `tile_url`, `router_url`, `geocoder_url`, `maplibre_js`, `maplibre_css` | | Point the card at your own (self-hosted) services. |
@@ -112,6 +117,14 @@ people:
 - **Companion App (Android)**: its `speed` attribute is in metres per second — set `speed_attribute: speed` and `speed_unit: ms`, or leave both empty to calculate speed from positions. For smoother live tracking, enable *High accuracy mode* in the app (costs phone battery).
 - **Life360**: its `driving` attribute is used automatically. To use its speed, set `speed_attribute: speed` and the matching `speed_unit` (check the attribute's unit in Developer Tools).
 - **iPhone Companion App** only reports on larger location changes, so markers update less often.
+
+## Live updates with Life360
+
+Life360 phones normally report every 30 seconds to a few minutes, so any map built on Life360 lags behind. When you open someone in the Life360 app, their phone switches to ~5-second updates for about a minute — that's why the app looks live. The [Life360 integration](https://github.com/pnbruckner/ha-life360) can send the same request (`homeassistant.update_entity` on a member's tracker, in versions that have a per-member "update location" button).
+
+[`examples/life360_live.yaml`](examples/life360_live.yaml) is a Home Assistant package that does this **only while someone is travelling**: it starts when Life360 says they're driving (or they're above 12 km/h), asks every 30 seconds, and stops 3 minutes after they've stopped, a minute after they get home, or after 3 hours. Phones aren't asked while parked or at home. Replace the example trackers with yours and follow the install notes at the top of the file.
+
+With updates every few seconds, trails are accurate on their own and the card skips road routing for them.
 
 ## Privacy & external services
 
