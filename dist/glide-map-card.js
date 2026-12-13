@@ -15,7 +15,7 @@
  * MIT licence.
  */
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const ELEMENT = 'glide-map-card';
 const EDITOR = 'glide-map-card-editor';
 const PALETTE = ['#818cf8', '#f472b6', '#fb923c', '#34d399', '#60a5fa', '#facc15', '#a78bfa', '#f87171'];
@@ -2138,6 +2138,14 @@ class GlideMapCardEditor extends HTMLElement {
     this._entityCount = n;
   }
 
+  // Home Assistant freezes every config the editor sends (and hands it back), so always change a
+  // fresh copy — editing the frozen one fails silently and the second change never arrives.
+  _mutable() {
+    this._config = JSON.parse(JSON.stringify(this._config || {}));
+    if (!Array.isArray(this._config.people)) this._config.people = [];
+    return this._config;
+  }
+
   _emit() {
     const cfg = { ...this._config };
     cfg.people = (cfg.people || []).map((p) => {
@@ -2253,7 +2261,7 @@ class GlideMapCardEditor extends HTMLElement {
     });
     root.querySelectorAll('button[data-act]').forEach((b) => b.addEventListener('click', (e) => {
       e.preventDefault();
-      const i = +b.dataset.i, people = this._config.people;
+      const i = +b.dataset.i, people = this._mutable().people;
       const act = b.dataset.act;
       if (act === 'add') {
         const used = new Set(people.map((p) => p.entity));
@@ -2269,6 +2277,7 @@ class GlideMapCardEditor extends HTMLElement {
   }
 
   _onField(el) {
+    this._mutable();
     const key = el.dataset.key;
     let v;
     if (el.type === 'checkbox') v = el.checked;
