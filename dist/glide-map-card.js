@@ -15,7 +15,7 @@
  * MIT licence.
  */
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const ELEMENT = 'glide-map-card';
 const EDITOR = 'glide-map-card-editor';
 const PALETTE = ['#818cf8', '#f472b6', '#fb923c', '#34d399', '#60a5fa', '#facc15', '#a78bfa', '#f87171'];
@@ -45,7 +45,9 @@ const DEFAULTS = {
   geocoder: 'nominatim',     // road / landmark names in the people list: nominatim | none
   geocoder_url: 'https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&namedetails=1&accept-language=en',
   trail_smoothing: 0,        // rounding passes for closely spaced GPS points (0 = off: rounding cuts corners)
-  resnap_every_s: 45,        // while moving, re-match the newest part of the trail to roads this often
+  resnap_every_s: 20,        // while moving, re-match the newest part of the trail to roads this often
+  trail_clear_after_stop_min: 0,   // clear a person's trail this many minutes after they stop (0 = keep)
+  show_clear_button: true,   // map button that clears all trails (they stay cleared after a refresh)
   gap_m: 200,                // a stretch longer than this that couldn't be matched to a road is drawn dashed
   dense_gap_s: 20,           // updates this close in time…
   dense_dist_m: 250,         // …and distance are joined directly (accurate already, no routing needed)
@@ -176,6 +178,10 @@ const ICONS = {
   follow:
     '<svg viewBox="0 0 24 24" width="16" height="16" xmlns="http://www.w3.org/2000/svg">' +
     '<path d="M12 2.5 19.5 20.5 12 16.6 4.5 20.5Z" fill="currentColor"/></svg>',
+  erase:
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">' +
+    '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
   fit:
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" ' +
     'stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">' +
@@ -458,6 +464,7 @@ class GlideMapCard extends HTMLElement {
       '<div class="flm-ctl">' +
         '<div class="flm-grp"><button data-a="in" title="Zoom in">+</button><button data-a="out" title="Zoom out">−</button></div>' +
         '<div class="flm-grp"><button data-a="3d" class="txt"></button><button data-a="view"></button></div>' +
+        (c.hours_to_show && c.show_clear_button ? '<div class="flm-grp"><button data-a="clear" title="Clear trails">' + ICONS.erase + '</button></div>' : '') +
       '</div>' +
       '<div class="flm-focus"><span class="dot"></span>Following <b></b><span class="x">✕</span></div>' +
       '</div>' + (c.show_list ? '<div class="gl-list"></div>' : '') + '</ha-card>';
@@ -483,6 +490,7 @@ class GlideMapCard extends HTMLElement {
     const saved3d = lsGet('glide-3d');
     this._is3d = saved3d == null ? !!c.three_d : saved3d !== '0';
     this._loadView();
+    this._clearedAt = +lsGet('glide-trails-cleared') || 0;          // a manual clear also stops old history reloading
     const z = this._hass.states[c.zone];
     const firstAt = c.people.map((p) => this._hass.states[p.entity]).find(hasLocation);
     const start = firstAt ? [+firstAt.attributes.longitude, +firstAt.attributes.latitude]
@@ -824,7 +832,7 @@ class GlideMapCard extends HTMLElement {
     try {
       const res = await this._hass.callWS({
         type: 'history/history_during_period',
-        start_time: new Date(Date.now() - c.hours_to_show * 3600e3).toISOString(),
+        start_time: new Date(Math.max(Date.now() - c.hours_to_show * 3600e3, this._clearedAt || 0)).toISOString(),
         entity_ids: c.people.map((p) => p.entity),
         minimal_response: false,
         no_attributes: false,
@@ -941,6 +949,7 @@ class GlideMapCard extends HTMLElement {
     // treat it as a live drive (no vehicle, no follow camera, no straight trail across town).
     if (distM(t.to || t.cur, pos) > c.still_radius_m && (age > c.stale_fix_s * 1000 || fixGap > c.max_gap_s)) {
       t.anchor = pos.slice(); t.cand = pos.slice(); t.lastMoveAt = 0; t.tripVehicle = null; t.fastSince = null;
+      t.realGlide = false; t.committed = false;
       t.from = t.cur.slice(); t.to = pos; t.t0 = now; t.lastFixAt = now;
       t.dur = distM(t.cur, pos) > 30000 ? 0 : 1500; t.anim = t.dur > 0;
       this._setPath(t, [t.from, pos], false);
@@ -993,13 +1002,15 @@ class GlideMapCard extends HTMLElement {
       t.heading = bearing(fromPt, pos);
       const spdGap = fixGap > 1 ? fixGap : gapS;
       t.calcSpd = Math.min((dist / spdGap) * 3.6, 180);
-      this._commitTraversed(t, now);               // trail = where the marker has been (on the road)
+      if (!t.committed) this._commitTraversed(t, now);   // trail = where the marker has been (on the road)
       const cutoff = now - c.hours_to_show * 3600e3;
       while (t.pts.length && (!t.pts[0] || t.pts[0][2] < cutoff)) t.pts.shift();
     }
 
     t.teleport = false;
     t.waiting = false;
+    t.realGlide = real;
+    t.committed = false;
     t.from = t.cur.slice();
     t.to = pos;
     t.t0 = now;
@@ -1049,6 +1060,7 @@ class GlideMapCard extends HTMLElement {
 
   _commitTraversed(t, now) {
     const flag = t.pathRouted ? 1 : 0;
+    if (!t.pts.length && t.from) t.pts.push([t.from[0], t.from[1], now, 0]);   // trail restarts where this leg began
     if (!flag) t.resnapDirty = true;
     for (const v of this._traversed(t)) t.pts.push([v[0], v[1], now, flag]);
     t.pts.push([t.cur[0], t.cur[1], now, flag]);
@@ -1089,6 +1101,38 @@ class GlideMapCard extends HTMLElement {
       '?overview=full&geometries=geojson&alternatives=false';
   }
 
+  // Trails older than hours_to_show (or than a manual clear) go; optionally a finished trip's trail
+  // goes trail_clear_after_stop_min minutes after the person stops.
+  _pruneTrail(t, now) {
+    const c = this._config;
+    const cutoff = Math.max(now - c.hours_to_show * 3600e3, this._clearedAt || 0);
+    let changed = false;
+    while (t.pts.length && (!t.pts[0] || t.pts[0][2] < cutoff)) { t.pts.shift(); changed = true; }
+    if (c.trail_clear_after_stop_min > 0) {
+      if (t.mode && t.mode !== 'idle') t.idleSince = null;
+      else {
+        if (!t.idleSince) {
+          let last = null;
+          for (let i = t.pts.length - 1; i >= 0 && !last; i--) last = t.pts[i];
+          t.idleSince = last ? last[2] : now;
+        }
+        if (t.pts.length && !t.anim && now - t.idleSince > c.trail_clear_after_stop_min * 60000) { t.pts = []; changed = true; }
+      }
+    }
+    if (changed) this._drawTrail(t);
+  }
+
+  clearTrails() {
+    const now = Date.now();
+    this._clearedAt = now;
+    lsSet('glide-trails-cleared', String(now));
+    for (const t of this._tracks || []) { t.pts = []; t.resnapDirty = false; t.resnapSoon = 0; t.idleSince = null; }
+    this._trailDirty = true;
+    this._kick();
+    const b = this.shadowRoot && this.shadowRoot.querySelector('button[data-a="clear"]');
+    if (b) { b.classList.add('on'); setTimeout(() => b.classList.remove('on'), 900); }
+  }
+
   // While someone travels, re-match the newest unmatched part of their trail to roads in one
   // request — the same thing a dashboard refresh does with the history — so live trails don't
   // cut corners or keep guessed lines until the next refresh. Runs every resnap_every_s while
@@ -1097,12 +1141,12 @@ class GlideMapCard extends HTMLElement {
     const c = this._config;
     if (!c.snap_to_roads || t.resnapPending || !t.pts.length) return;
     const stopped = !t.mode || t.mode === 'idle';
-    const due = now - (t.resnapAt || 0) >= c.resnap_every_s * 1000;
+    const due = now - (t.resnapAt || 0) >= c.resnap_every_s * 1000 || (t.resnapSoon && now >= t.resnapSoon);
     if (!(stopped ? t.resnapDirty : due)) return;
     let i = t.pts.length - 1;
     while (i >= 0 && t.pts[i] && !t.pts[i][3]) i--;
     let run = t.pts.slice(i >= 0 && t.pts[i] ? i : i + 1);      // keep the last matched point as anchor
-    if (run.length < 3) { if (stopped) t.resnapDirty = false; return; }
+    if (run.length < 2) { if (stopped) t.resnapDirty = false; return; }
     let len = 0;
     for (let k = 1; k < run.length; k++) len += distM(run[k - 1], run[k]);
     if (len < 150) { if (stopped) t.resnapDirty = false; return; }
@@ -1112,10 +1156,10 @@ class GlideMapCard extends HTMLElement {
     if (way.length < 2) return;
     t.resnapPending = true;
     t.resnapAt = now;
+    t.resnapSoon = 0;
     t.resnapDirty = false;
     const ids = run.slice();
-    this._routeFetch(this._routeUrl(way, t.mode === 'walk' ? 'foot' : 'car'), false).then((route) => {
-      if (!this._legsOk(route, way)) return;
+    this._routeAny(way, t.mode === 'walk' ? 'foot' : 'car', false).then((route) => {
       const s0 = t.pts.indexOf(ids[0]);
       if (s0 < 0 || ids.some((p, k) => t.pts[s0 + k] !== p)) return;   // trail changed meanwhile
       const g = route.geometry.coordinates, ta = ids[0][2], tb = ids[ids.length - 1][2];
@@ -1125,6 +1169,19 @@ class GlideMapCard extends HTMLElement {
       d.resnap = (d.resnap || 0) + 1;
       this._drawTrail(t);
     }).catch(() => {}).finally(() => { t.resnapPending = false; });
+  }
+
+  // Route through points; if the car route is a long detour (one-way streets), ask again with the
+  // walking profile, which ignores one-way rules: right for drawing where someone has been.
+  _routeAny(points, profile, live) {
+    return this._routeFetch(this._routeUrl(points, profile), live).then((route) => {
+      if (this._legsOk(route, points)) return route;
+      if (profile !== 'car') throw new Error('detour');
+      return this._routeFetch(this._routeUrl(points, 'foot'), live).then((r2) => {
+        if (this._legsOk(r2, points)) return r2;
+        throw new Error('detour');
+      });
+    });
   }
 
   // Reject routes that wander (GPS jump, wrong side of a divided road → huge U-turn loop)
@@ -1139,11 +1196,10 @@ class GlideMapCard extends HTMLElement {
     const release = () => {                      // start a held glide now
       if (t.fixId === fixId && t.waiting) { t.waiting = false; t.t0 = Math.min(t.t0, Date.now()); this._kick(); }
     };
-    this._routeFetch(this._routeUrl([from, to], profile), true).then((route) => {
+    this._routeAny([from, to], profile, true).then((route) => {
       if (t.fixId !== fixId || !t.anim) return;
-      if (!this._legsOk(route, [from, to])) { d.fail++; d.lastErr = 'detour'; release(); return; }
       const k = t.dur ? (Date.now() - t.t0) / t.dur : 1;
-      if (k > 0.5) { d.fail++; d.lastErr = 'late'; release(); return; }   // too late to swap without a jump
+      if (k > 0.5) { d.fail++; d.lastErr = 'late'; t.resnapSoon = Date.now() + 2000; release(); return; }
       const road = route.geometry.coordinates.map((c) => [c[1], c[0]]);
       // End on the road when the GPS point is just beside it (no little spur off the road)
       const end = distM(road[road.length - 1], to) <= 30 ? [] : [to];
@@ -1152,6 +1208,7 @@ class GlideMapCard extends HTMLElement {
       release();
     }).catch((e) => {
       d.fail++; d.lastErr = String(e.message || e).slice(0, 24);
+      t.resnapSoon = Date.now() + 4000;          // try again soon as part of the trail re-match
       release();
       if (!/queue full/.test(e.message)) console.debug('glide-map-card: route', e.message);
     });
@@ -1159,6 +1216,7 @@ class GlideMapCard extends HTMLElement {
 
   // Re-draw the history trail along roads (moving parts only), a chunk of waypoints per request
   async _routeHistory(t, seedCount) {
+    const startedAt = Date.now();
     const all = t.pts.slice(0, seedCount);
     const cut = all.lastIndexOf(null);                 // only route the part after the last break
     const head = cut >= 0 ? all.slice(0, cut + 1) : [];
@@ -1175,8 +1233,8 @@ class GlideMapCard extends HTMLElement {
       if (n >= 6) { chunk.slice(1).forEach((p) => out.push([p[0], p[1], p[2], 0])); continue; }   // cap the requests
       let ok = false;
       try {
-        const route = await this._routeFetch(this._routeUrl(chunk, 'car'));
-        if (this._legsOk(route, chunk)) {
+        const route = await this._routeAny(chunk, 'car', false).catch(() => null);
+        if (route) {
           const g = route.geometry.coordinates, ta = chunk[0][2], tb = chunk[chunk.length - 1][2];
           g.forEach((c, i) => out.push([c[1], c[0], ta + ((tb - ta) * i) / Math.max(1, g.length - 1), 1]));
           ok = true;
@@ -1185,6 +1243,7 @@ class GlideMapCard extends HTMLElement {
       if (!ok) chunk.slice(1).forEach((p) => out.push([p[0], p[1], p[2], 0]));
       if (!this._map) return;
     }
+    if ((this._clearedAt || 0) > startedAt) return;   // trails were cleared meanwhile
     t.pts = head.concat(out, t.pts.slice(seedCount));
     this._drawTrail(t);
   }
@@ -1293,6 +1352,7 @@ class GlideMapCard extends HTMLElement {
 
       this._wantPlace(t, now);
       this._maybeResnap(t, now);
+      this._pruneTrail(t, now);
     }
     this._renderList(now);
     this._camera(now, false);
@@ -1526,7 +1586,10 @@ class GlideMapCard extends HTMLElement {
             if (distM(a, b) > 5) t.heading = bearing(a, b);   // turn with the road
           }
         } else t.cur = [lerp(t.from[0], t.to[0], k), lerp(t.from[1], t.to[1], k)];
-        if (k >= 1) { t.anim = false; this._needRefresh = true; } else more = true;
+        if (k >= 1) {
+          t.anim = false; this._needRefresh = true;
+          if (t.realGlide && !t.committed) { this._commitTraversed(t, now); t.committed = true; }
+        } else more = true;
         this._place(t, t.cur);
         this._trailDirty = true;
       }
@@ -1795,6 +1858,8 @@ class GlideMapCard extends HTMLElement {
     on(btn('out'), () => { this._userAt = Date.now(); this._map.zoomOut(); });
     on(this._btn3d, () => this._set3d(!this._is3d));
     on(this._viewBtn, () => this._setView(this._view === 'follow' ? 'fit' : 'follow'));
+    const clr = btn('clear');
+    if (clr) on(clr, () => this.clearTrails());
     const chip = root.querySelector('.flm-focus');
     chip.addEventListener('click', () => { if (this._cam && this._cam.focus) this.focus(this._cam.focus); });
   }
@@ -1982,7 +2047,9 @@ const EDITOR_SECTIONS = [
   },
   {
     title: 'Trails & places', fields: [
-      ['hours_to_show', 'number', 'Trail length (hours, 0 = off)', { min: 0, max: 48 }],
+      ['hours_to_show', 'number', 'Keep trails for (hours, 0 = no trails)', { min: 0, max: 48 }],
+      ['trail_clear_after_stop_min', 'number', 'Clear a trip\'s trail after stopping for (min, 0 = keep)', { min: 0 }],
+      ['show_clear_button', 'bool', 'Show a "clear trails" button on the map'],
       ['snap_to_roads', 'bool', 'Follow real roads between updates (OpenStreetMap routing)'],
       ['trail_smoothing', 'number', 'Trail smoothing passes', { min: 0, max: 5 }],
       ['gap_m', 'number', 'Draw unmatched stretches longer than (m) dashed', { min: 50 }],

@@ -18,7 +18,7 @@ Works with **any tracker that reports a location**: Home Assistant Companion App
 - **Travelling together** — people moving close together share one icon with all their initials.
 - **Follow camera** — zooms in on whoever is moving (heading-up in 3D), zooms out to show everyone every few minutes, and returns to everyone when all have stopped. **Follow / Show all** button.
 - **GPS-drift filter** — small jumps while someone is parked are ignored, so the icon doesn't flicker.
-- **Trails** for the last few hours, snapped to roads and smoothed.
+- **Trails** for the last few hours, matched to real roads while the trip happens (one-way streets handled), with a setting for how long they stay and a button to clear them.
 - **People list** under the map: status (Home / Away / zone / speed / Walking), road or landmark name, battery and charging, last update. **Tap an avatar to follow that person** on the map; tap a name for details.
 - **Highlight** — party hat and a label (e.g. "Happy Birthday!") when a per-person entity is on.
 - **Visual editor** for everything.
@@ -103,10 +103,12 @@ people:
 | `together_m` / `apart_m` | `150` / `350` | Share one icon within this distance, split again beyond the second. |
 | `vehicle_scale` | `0.8` | Car / bike icon size. |
 | `max_anim_s` | `12` | The marker catches up with each new location within this many seconds. |
-| `hours_to_show` | `2` | Trail length (0 = off). |
+| `hours_to_show` | `2` | Keep trails for this many hours; older parts disappear even if nobody moves (0 = no trails). |
+| `trail_clear_after_stop_min` | `0` | Clear a person's trail this many minutes after they stop, so finished trips go away (0 = keep). |
+| `show_clear_button` | `true` | A bin button on the map clears all trails. Cleared trails don't come back after a refresh (stored in that browser). |
 | `snap_to_roads` | `true` | Glide and draw trails along real roads (OSRM routing). |
 | `trail_smoothing` | `0` | Rounding passes for closely spaced GPS points (off by default: rounding cuts corners). Road-matched parts stay exact. |
-| `resnap_every_s` | `45` | While someone is moving, re-match the newest part of their trail to roads this often (and once more when they stop), so live trails match what a refresh would show. |
+| `resnap_every_s` | `20` | While someone is moving, re-match the newest part of their trail to roads this often (and once more when they stop), so live trails match what a refresh would show. |
 | `gap_m` | `200` | A stretch longer than this that couldn't be matched to a road is drawn as a faint dashed line instead of a guessed curve. |
 | `debug` | `false` | Small overlay per person: how often updates arrive, how old the last one is, and road-matching results. |
 | `geocoder` | `nominatim` | Road / landmark names in the list, or `none`. |
