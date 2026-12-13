@@ -15,7 +15,7 @@
  * MIT licence.
  */
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const ELEMENT = 'glide-map-card';
 const EDITOR = 'glide-map-card-editor';
 const PALETTE = ['#818cf8', '#f472b6', '#fb923c', '#34d399', '#60a5fa', '#facc15', '#a78bfa', '#f87171'];
@@ -44,7 +44,8 @@ const DEFAULTS = {
   follow_heading: true,      // 3D + following one vehicle → map turns to the direction of travel
   geocoder: 'nominatim',     // road / landmark names in the people list: nominatim | none
   geocoder_url: 'https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&namedetails=1&accept-language=en',
-  trail_smoothing: 2,        // rounding passes for closely spaced GPS points (0 = raw); road parts stay exact
+  trail_smoothing: 0,        // rounding passes for closely spaced GPS points (0 = off: rounding cuts corners)
+  resnap_every_s: 45,        // while moving, re-match the newest part of the trail to roads this often
   gap_m: 200,                // a stretch longer than this that couldn't be matched to a road is drawn dashed
   dense_gap_s: 20,           // updates this close in time…
   dense_dist_m: 250,         // …and distance are joined directly (accurate already, no routing needed)
@@ -1048,6 +1049,7 @@ class GlideMapCard extends HTMLElement {
 
   _commitTraversed(t, now) {
     const flag = t.pathRouted ? 1 : 0;
+    if (!flag) t.resnapDirty = true;
     for (const v of this._traversed(t)) t.pts.push([v[0], v[1], now, flag]);
     t.pts.push([t.cur[0], t.cur[1], now, flag]);
   }
@@ -1085,6 +1087,44 @@ class GlideMapCard extends HTMLElement {
     return this._config.router_url.replace('{profile}', profile) +
       points.map((p) => p[1].toFixed(6) + ',' + p[0].toFixed(6)).join(';') +
       '?overview=full&geometries=geojson&alternatives=false';
+  }
+
+  // While someone travels, re-match the newest unmatched part of their trail to roads in one
+  // request — the same thing a dashboard refresh does with the history — so live trails don't
+  // cut corners or keep guessed lines until the next refresh. Runs every resnap_every_s while
+  // moving, and once more as soon as they stop.
+  _maybeResnap(t, now) {
+    const c = this._config;
+    if (!c.snap_to_roads || t.resnapPending || !t.pts.length) return;
+    const stopped = !t.mode || t.mode === 'idle';
+    const due = now - (t.resnapAt || 0) >= c.resnap_every_s * 1000;
+    if (!(stopped ? t.resnapDirty : due)) return;
+    let i = t.pts.length - 1;
+    while (i >= 0 && t.pts[i] && !t.pts[i][3]) i--;
+    let run = t.pts.slice(i >= 0 && t.pts[i] ? i : i + 1);      // keep the last matched point as anchor
+    if (run.length < 3) { if (stopped) t.resnapDirty = false; return; }
+    let len = 0;
+    for (let k = 1; k < run.length; k++) len += distM(run[k - 1], run[k]);
+    if (len < 150) { if (stopped) t.resnapDirty = false; return; }
+    let way = [run[0]];
+    for (let k = 1; k < run.length; k++) if (distM(way[way.length - 1], run[k]) >= 40 || k === run.length - 1) way.push(run[k]);
+    if (way.length > 40) { way = way.slice(-40); run = run.slice(run.indexOf(way[0])); }
+    if (way.length < 2) return;
+    t.resnapPending = true;
+    t.resnapAt = now;
+    t.resnapDirty = false;
+    const ids = run.slice();
+    this._routeFetch(this._routeUrl(way, t.mode === 'walk' ? 'foot' : 'car'), false).then((route) => {
+      if (!this._legsOk(route, way)) return;
+      const s0 = t.pts.indexOf(ids[0]);
+      if (s0 < 0 || ids.some((p, k) => t.pts[s0 + k] !== p)) return;   // trail changed meanwhile
+      const g = route.geometry.coordinates, ta = ids[0][2], tb = ids[ids.length - 1][2];
+      const road = g.map((q, k) => [q[1], q[0], ta + ((tb - ta) * k) / Math.max(1, g.length - 1), 1]);
+      t.pts.splice(s0, ids.length, ...road);
+      const d = (t.diag = t.diag || { fixes: 0, ok: 0, fail: 0, direct: 0 });
+      d.resnap = (d.resnap || 0) + 1;
+      this._drawTrail(t);
+    }).catch(() => {}).finally(() => { t.resnapPending = false; });
   }
 
   // Reject routes that wander (GPS jump, wrong side of a divided road → huge U-turn loop)
@@ -1252,6 +1292,7 @@ class GlideMapCard extends HTMLElement {
       if (z !== t.zOff) { t.zOff = z; t.mkEl.style.zIndex = z; t.vmkEl.style.zIndex = z - 5; }
 
       this._wantPlace(t, now);
+      this._maybeResnap(t, now);
     }
     this._renderList(now);
     this._camera(now, false);
@@ -1834,6 +1875,7 @@ class GlideMapCard extends HTMLElement {
       const name = String(t.p.initials || t.p._initials || t.p.entity).slice(0, 3);
       return name + ' ' + (t.mode || 'idle').padEnd(4) + ' fix ' + age + ' ago · every ' + every +
         ' · road ' + d.ok + '✓ ' + d.fail + '✗ ' + d.direct + '↦' + (d.lastErr ? ' (' + d.lastErr + ')' : '') +
+        (d.resnap ? ' · re-matched ' + d.resnap : '') +
         (t.reqAt && now - t.reqAt < 60000 ? ' · live' : '');
     }).join('\n');
   }
@@ -1944,6 +1986,7 @@ const EDITOR_SECTIONS = [
       ['snap_to_roads', 'bool', 'Follow real roads between updates (OpenStreetMap routing)'],
       ['trail_smoothing', 'number', 'Trail smoothing passes', { min: 0, max: 5 }],
       ['gap_m', 'number', 'Draw unmatched stretches longer than (m) dashed', { min: 50 }],
+      ['resnap_every_s', 'number', 'While moving, re-match the live trail to roads every (s)', { min: 15 }],
       ['debug', 'bool', 'Show diagnostics (update rate, fix age, road matching)'],
       ['geocoder', 'select', 'Road / landmark names', ['nominatim', 'none']],
       ['highlight_text', 'text', 'Highlight label (shown when a person\'s highlight entity is on)'],

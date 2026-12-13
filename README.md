@@ -105,7 +105,8 @@ people:
 | `max_anim_s` | `12` | The marker catches up with each new location within this many seconds. |
 | `hours_to_show` | `2` | Trail length (0 = off). |
 | `snap_to_roads` | `true` | Glide and draw trails along real roads (OSRM routing). |
-| `trail_smoothing` | `2` | Rounding passes for closely spaced GPS points. Road-matched parts stay exact. |
+| `trail_smoothing` | `0` | Rounding passes for closely spaced GPS points (off by default: rounding cuts corners). Road-matched parts stay exact. |
+| `resnap_every_s` | `45` | While someone is moving, re-match the newest part of their trail to roads this often (and once more when they stop), so live trails match what a refresh would show. |
 | `gap_m` | `200` | A stretch longer than this that couldn't be matched to a road is drawn as a faint dashed line instead of a guessed curve. |
 | `debug` | `false` | Small overlay per person: how often updates arrive, how old the last one is, and road-matching results. |
 | `geocoder` | `nominatim` | Road / landmark names in the list, or `none`. |
